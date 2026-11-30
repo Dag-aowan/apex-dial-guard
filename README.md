@@ -15,8 +15,8 @@
 
 去 Releases 下载，解压直接用，不需要安装，也不需要管理员权限。
 
-- `ApexDialGuard-LITE-v1.0.zip`
-- `ApexDialGuard-FULL-v1.0.zip`
+- `ApexDialGuard-LITE-v1.0.1.zip`（最新轻量版）
+- `ApexDialGuard-FULL-v1.1.zip`（最新完整版，带断网提示）
 
 ## 用法
 
