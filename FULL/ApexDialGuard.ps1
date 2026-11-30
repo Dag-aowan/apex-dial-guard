@@ -28,14 +28,16 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('GUI', 'Guard', 'Status', 'Dial', 'Test', 'Install', 'Uninstall', 'Pause', 'Resume')]
+    [ValidateSet('GUI', 'Guard', 'Status', 'Dial', 'Test', 'Install', 'Uninstall', 'Pause', 'Resume', 'Toast')]
     [string]$Mode = 'GUI',
+    [ValidateSet('down', 'ok', 'timeout')]
+    [string]$Kind = 'down',
     [switch]$Yes
 )
 
 $ErrorActionPreference = 'Continue'
 $Script:AppName = 'ApexDialGuard FULL'
-$Script:Version = '1.0'
+$Script:Version = '1.1'
 $Script:DataDir = Join-Path $env:LOCALAPPDATA 'ApexDialGuard'
 $Script:ConfigFile = Join-Path $Script:DataDir 'config.json'
 $Script:CredFile = Join-Path $Script:DataDir 'cred.dat'
@@ -78,7 +80,7 @@ function Test-Internet {
         try {
             $client = New-Object System.Net.Sockets.TcpClient
             $iar = $client.BeginConnect($p.Host, $p.Port, $null, $null)
-            if ($iar.AsyncWaitHandle.WaitOne(1000) -and $client.Connected) { return $true }
+            if ($iar.AsyncWaitHandle.WaitOne(500) -and $client.Connected) { return $true }
         } catch { } finally { if ($client) { try { $client.Close() } catch { } } }
     }
     return $false
@@ -131,22 +133,27 @@ function Get-GameRunning {
 
 function Get-Config {
     $name = ''
+    $toast = $true
     if (Test-Path -LiteralPath $Script:ConfigFile) {
         try {
             $o = Get-Content -LiteralPath $Script:ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($o.ConnName) { $name = [string]$o.ConnName }
+            if ($null -ne $o.Toast) { $toast = [bool]$o.Toast }
         } catch { }
     }
     if (-not $name) {
         $conns = Get-DialConnections
         $name = if ($conns.Count -gt 0) { $conns[0] } else { '宽带连接' }
     }
-    return [pscustomobject]@{ ConnName = $name }
+    return [pscustomobject]@{ ConnName = $name; Toast = $toast }
 }
 
-function Save-Config([string]$Name) {
+function Save-Config([string]$Name, $Toast) {
     Initialize-DataDir
-    [pscustomobject]@{ ConnName = $Name } | ConvertTo-Json | Set-Content -LiteralPath $Script:ConfigFile -Encoding UTF8
+    # 没显式传 Toast 就沿用配置文件里现有的值，避免保存连接名时把开关重置
+    if ($null -eq $Toast) { $Toast = (Get-Config).Toast }
+    [pscustomobject]@{ ConnName = $Name; Toast = [bool]$Toast } |
+        ConvertTo-Json | Set-Content -LiteralPath $Script:ConfigFile -Encoding UTF8
 }
 
 function ConvertTo-Plain([Security.SecureString]$Secure) {
@@ -174,22 +181,37 @@ function Get-Cred2 {
 
 # ================================================================ 拨号动作
 
-function Disconnect-Dial([string]$Name) {
-    try { (& rasdial $Name /disconnect 2>&1) | Out-Null } catch { }
-    Start-Sleep -Seconds 2
+function Get-DialIp([string]$Name) {
+    $a = Get-NetIPAddress -InterfaceAlias $Name -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($a -and $a.IPAddress) { return $a.IPAddress }
+    return $null
 }
 
-function Connect-Dial([string]$Name, [int]$Attempts = 5, [int]$Delay = 5) {
+function Disconnect-Dial([string]$Name) {
+    # 幂等：没有会话时只会报错，不产生副作用
+    try { (& rasdial $Name /disconnect 2>&1) | Out-Null } catch { }
+    Start-Sleep -Milliseconds 800
+}
+
+function Connect-Dial([string]$Name, [int]$Attempts = 3, [int]$Delay = 2) {
     $c = Get-Cred2
     if (-not $c) { Write-Both '缺少账号密码，无法拨号'; return $false }
     for ($i = 1; $i -le $Attempts; $i++) {
         try {
             $out = (& rasdial $Name $c.User $c.Password 2>&1) -join ' '
             if ($LASTEXITCODE -eq 0) {
-                Write-Log ('拨号成功（第 ' + $i + ' 次）')
-                return $true
+                # 必须真的拿到 IP 才算成功：僵尸会话会"拨号成功"但没有 IP
+                for ($j = 0; $j -lt 8; $j++) {
+                    if (Get-DialIp $Name) {
+                        Write-Log ('拨号成功（第 ' + $i + ' 次）')
+                        return $true
+                    }
+                    Start-Sleep -Milliseconds 300
+                }
+                Write-Log ('拨号返回成功但没拿到 IP（第 ' + $i + ' 次），视为失败')
+            } else {
+                Write-Log ('拨号失败（' + $i + '/' + $Attempts + '，错误码 ' + $LASTEXITCODE + '）')
             }
-            Write-Log ('拨号失败（' + $i + '/' + $Attempts + '，错误码 ' + $LASTEXITCODE + '）')
         } catch {
             Write-Log ('拨号异常：' + $_.Exception.Message)
         }
@@ -198,19 +220,39 @@ function Connect-Dial([string]$Name, [int]$Attempts = 5, [int]$Delay = 5) {
     return $false
 }
 
-function Ensure-Online([string]$Name) {
-    if (Test-Internet) { return $true }
+function Show-Toast([string]$Kind) {
+    try {
+        $cfg = Get-Config
+        if (-not $cfg.Toast) { return }
+        $self = $PSCommandPath
+        if (-not $self -or -not (Test-Path -LiteralPath $self)) { $self = Join-Path $Script:DataDir 'ApexDialGuard.ps1' }
+        Start-Process 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+            '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', $self, '-Mode', 'Toast', '-Kind', $Kind
+        ) | Out-Null
+    } catch { }
+}
+
+function Ensure-Online([string]$Name, [switch]$KnownOffline) {
+    # 守护已经确认断网时跳过重复探测，省掉最多 2.7 秒
+    if (-not $KnownOffline -and (Test-Internet)) { return $true }
     Write-Log ('检测到断网，开始恢复（连接：' + $Name + '）')
-    # 会话已经掉了就不用再等断开，直接拨
-    $stillUp = ((Get-ConnectedDialName) -eq $Name)
-    if ($stillUp) { Disconnect-Dial $Name } else { Write-Log '会话已不存在，跳过断开' }
+    Show-Toast 'down'
+    # 无条件断开：僵尸会话在 RAS 里仍显示已连接，但接口没有 IP，
+    # 不显式断开的话，后面怎么拨都拿不到地址。
+    Disconnect-Dial $Name
+    Write-Log '已发送断开指令'
     if (Connect-Dial $Name) {
-        for ($i = 0; $i -lt 6; $i++) {
-            if (Test-Internet) { Write-Log '已恢复联网'; return $true }
-            Start-Sleep -Seconds 1
+        for ($i = 0; $i -lt 10; $i++) {
+            if (Test-Internet) {
+                Write-Log '已恢复联网'
+                Show-Toast 'ok'
+                return $true
+            }
+            Start-Sleep -Milliseconds 500
         }
     }
     Write-Log '恢复失败，等待下次重试'
+    Show-Toast 'timeout'
     return $false
 }
 
@@ -232,33 +274,39 @@ function Invoke-Guard {
     $fail = 0
     $lastGame = Get-Date
     $lastRestore = (Get-Date).AddMinutes(-1)
+    $probeTick = 0
     try {
         while ($true) {
             if (Test-Path -LiteralPath $Script:PauseFile) { Start-Sleep -Seconds 30; continue }
 
+            # 每 0.5 秒醒一次，先看游戏在不在，再决定要不要探测网络。
+            # 这样游戏刚启动时最多 0.5 秒就能切到快节奏，不会因为"睡 15 秒"漏掉断网。
             $inGame = Get-GameRunning
             if ($inGame) {
                 $lastGame = Get-Date
-                $interval = 1
-                $threshold = 2
+                $probeEvery = 1
             } else {
-                $interval = if (((Get-Date) - $lastGame).TotalSeconds -lt 60) { 2 } else { 15 }
-                $threshold = 3
+                $probeEvery = if (((Get-Date) - $lastGame).TotalSeconds -lt 60) { 4 } else { 10 }
             }
+            $threshold = 2
 
-            if (Test-Internet) {
-                if ($fail -ge $threshold) { Write-Log '网络已恢复' }
-                $fail = 0
-            } else {
-                $fail++
-                if ($fail -ge $threshold -and ((Get-Date) - $lastRestore).TotalSeconds -gt 15) {
-                    $lastRestore = Get-Date
-                    Write-Log ('连续 ' + $fail + ' 次探测失败（' + $(if ($inGame) { '游戏中' } else { '空闲' }) + '），执行断开重拨')
-                    Ensure-Online $name | Out-Null
+            $probeTick++
+            if ($probeTick -ge $probeEvery) {
+                $probeTick = 0
+                if (Test-Internet) {
+                    if ($fail -ge $threshold) { Write-Log '网络已恢复' }
                     $fail = 0
+                } else {
+                    $fail++
+                    if ($fail -ge $threshold -and ((Get-Date) - $lastRestore).TotalSeconds -gt 8) {
+                        $lastRestore = Get-Date
+                        Write-Log ('连续 ' + $fail + ' 次探测失败（' + $(if ($inGame) { '游戏中' } else { '空闲' }) + '），执行断开重拨')
+                        Ensure-Online $name -KnownOffline | Out-Null
+                        $fail = 0
+                    }
                 }
             }
-            Start-Sleep -Seconds $interval
+            Start-Sleep -Milliseconds 500
         }
     } finally {
         if ($mutex) { try { $mutex.ReleaseMutex() } catch { } }
@@ -366,7 +414,7 @@ public class DpiHelper {
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ApexDialGuard FULL" Width="820" Height="700"
+        Title="ApexDialGuard FULL" Width="820" Height="744"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen"
         FontFamily="Microsoft YaHei UI" TextOptions.TextFormattingMode="Display">
@@ -455,6 +503,28 @@ public class DpiHelper {
       <Setter Property="FontSize" Value="13"/>
       <Setter Property="CaretBrush" Value="#E23B2E"/>
     </Style>
+    <Style TargetType="ToggleButton">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToggleButton">
+            <Border x:Name="track" Width="46" Height="24" CornerRadius="12" Background="#2A303B" BorderBrush="#3A4250" BorderThickness="1">
+              <Ellipse x:Name="knob" Width="18" Height="18" Fill="#8A919C" HorizontalAlignment="Left" Margin="3,0,0,0"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="track" Property="Background" Value="#2E9E6B"/>
+                <Setter TargetName="track" Property="BorderBrush" Value="#3ECF8E"/>
+                <Setter TargetName="knob" Property="Fill" Value="#FFFFFF"/>
+                <Setter TargetName="knob" Property="HorizontalAlignment" Value="Right"/>
+                <Setter TargetName="knob" Property="Margin" Value="0,0,3,0"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="track" Property="Opacity" Value="0.85"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
     <Style TargetType="PasswordBox">
       <Setter Property="Background" Value="#10131A"/>
       <Setter Property="Foreground" Value="#E7E9ED"/>
@@ -491,7 +561,7 @@ public class DpiHelper {
             <Border Width="4" Height="22" CornerRadius="2" Background="#E23B2E" Margin="0,0,10,0" VerticalAlignment="Center"/>
             <TextBlock Text="ApexDialGuard FULL" Style="{StaticResource H1}"/>
             <Border Background="#1B2029" CornerRadius="4" Padding="6,2" Margin="10,0,0,0" VerticalAlignment="Center">
-              <TextBlock Text="v1.0" Style="{StaticResource Muted}" FontSize="10"/>
+              <TextBlock Text="v1.1" Style="{StaticResource Muted}" FontSize="10"/>
             </Border>
           </StackPanel>
           <TextBlock Text="反作弊打断拨号后自动重连 · 开机自动拨号" Style="{StaticResource Muted}" Margin="14,6,0,0"/>
@@ -569,6 +639,11 @@ public class DpiHelper {
             <PasswordBox x:Name="TxtPass" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Height="34"/>
           </Grid>
           <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
+            <TextBlock Text="断网提示" VerticalAlignment="Center" Style="{StaticResource Muted}" Width="60"/>
+            <ToggleButton x:Name="TglToast" VerticalAlignment="Center"/>
+            <TextBlock x:Name="TxtToastHint" Text="断网时在屏幕左上角提示" Style="{StaticResource Muted}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
             <Button x:Name="BtnInstall" Content="保存并安装守护" Style="{StaticResource Primary}" Height="36" Padding="18,0"/>
             <TextBlock x:Name="TxtHint" Text="" Style="{StaticResource Muted}" Margin="14,0,0,0" VerticalAlignment="Center"/>
           </StackPanel>
@@ -625,6 +700,8 @@ public class DpiHelper {
     $el['TxtUser'].Text = ''
     $user = Get-Cred2
     if ($user) { $el['TxtUser'].Text = $user.User }
+    $el['TglToast'].IsChecked = [bool]$cfg.Toast
+    if (-not $cfg.Toast) { $el['TxtToastHint'].Text = '已关闭，不再提示' }
 
     function Refresh-Log {
         if (Test-Path -LiteralPath $Script:LogFile) {
@@ -746,6 +823,14 @@ public class DpiHelper {
             Refresh-Log
         })
 
+    $el['TglToast'].Add_Click({
+            $on = [bool]$el['TglToast'].IsChecked
+            $c = Get-Config
+            Save-Config $c.ConnName $on
+            $el['TxtToastHint'].Text = if ($on) { '断网时在屏幕左上角提示' } else { '已关闭，不再提示' }
+            Write-Log ('断网提示：' + $(if ($on) { '开启' } else { '关闭' }))
+            Refresh-Log
+        })
     $el['BtnDial'].Add_Click({
             $name = $el['TxtConn'].Text.Trim()
             $el['TxtHint'].Text = '正在检查…'
@@ -823,10 +908,118 @@ public class DpiHelper {
     $null = $window.ShowDialog()
 }
 
+# ================================================================ 断网提示窗
+
+function Show-ToastWindow([string]$Kind) {
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class ToastNative {
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
+}
+'@ -ErrorAction SilentlyContinue
+        [ToastNative]::SetProcessDpiAwareness(2) | Out-Null
+    } catch { }
+
+    # 同一时间只显示一条：先把上一条关掉，避免叠在一起
+    $pidFile = Join-Path $env:TEMP 'apex-toast.pid'
+    if (Test-Path -LiteralPath $pidFile) {
+        try {
+            $old = (Get-Content -LiteralPath $pidFile -Raw).Trim()
+            if ($old -and $old -ne [string]$PID) { Stop-Process -Id ([int]$old) -Force -ErrorAction SilentlyContinue }
+        } catch { }
+    }
+    try { Set-Content -LiteralPath $pidFile -Value $PID -Encoding ASCII } catch { }
+
+    $text = switch ($Kind) {
+        'ok' { '连接已恢复' }
+        'timeout' { '重连超时，稍后重试' }
+        default { '拨号已断开，正在重连…' }
+    }
+    $accent = switch ($Kind) {
+        'ok' { '#3ECF8E' }
+        'timeout' { '#E5484D' }
+        default { '#F5A524' }
+    }
+
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="ApexDialGuard" Width="380" Height="64"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        Topmost="True" ShowInTaskbar="False" ShowActivated="False"
+        ResizeMode="NoResize" WindowStartupLocation="Manual"
+        FontFamily="Microsoft YaHei UI" TextOptions.TextFormattingMode="Display">
+  <Grid x:Name="Root" Background="#E6171A21" ClipToBounds="True">
+    <TextBlock Text="Apex" FontSize="104" FontWeight="Bold" Foreground="#3A7D57" Opacity="0.32"
+               HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,-26,-14,0" IsHitTestVisible="False"/>
+    <StackPanel Orientation="Horizontal" Margin="20,0,0,0" VerticalAlignment="Center">
+      <Rectangle x:Name="Bar" Width="3" Height="28" Fill="#F5A524" VerticalAlignment="Center"/>
+      <TextBlock x:Name="Msg" Text="" Foreground="#EDEFF2" FontSize="14" Margin="14,0,0,0" VerticalAlignment="Center"/>
+    </StackPanel>
+  </Grid>
+</Window>
+'@
+
+    $w = [Windows.Markup.XamlReader]::Parse($xaml)
+    $root = $w.FindName('Root')
+    $w.FindName('Msg').Text = $text
+    $w.FindName('Bar').Fill = [Windows.Media.SolidColorBrush]::new([Windows.Media.ColorConverter]::ConvertFromString($accent))
+
+    $w.Left = 0
+    $w.Top = 72
+    $tt = New-Object Windows.Media.TranslateTransform(-380, 0)
+    $root.RenderTransform = $tt
+
+    $w.Show()
+    try {
+        $hwnd = (New-Object Windows.Interop.WindowInteropHelper($w)).Handle
+        $ex = [ToastNative]::GetWindowLong($hwnd, -20)
+        # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
+        [ToastNative]::SetWindowLong($hwnd, -20, ($ex -bor 0x08000000 -bor 0x00000080 -bor 0x00000020)) | Out-Null
+    } catch { }
+
+    # 0.25 秒滑入
+    $slide = New-Object Windows.Media.Animation.DoubleAnimation
+    $slide.From = -380
+    $slide.To = 0
+    $slide.Duration = [Windows.Duration]::new([TimeSpan]::FromMilliseconds(250))
+    $slide.EasingFunction = New-Object Windows.Media.Animation.CubicEase
+    $tt.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $slide)
+
+    # 停留 3 秒后 0.4 秒淡出
+    $timer = New-Object Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(3000)
+    $timer.Add_Tick({
+        $timer.Stop()
+        $fade = New-Object Windows.Media.Animation.DoubleAnimation
+        $fade.From = 1
+        $fade.To = 0
+        $fade.Duration = [Windows.Duration]::new([TimeSpan]::FromMilliseconds(400))
+        $fade.Add_Completed({
+            try { $w.Close() } catch { }
+            [Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
+        })
+        $root.BeginAnimation([Windows.UIElement]::OpacityProperty, $fade)
+    })
+    $timer.Start()
+
+    [Windows.Threading.Dispatcher]::Run()
+
+    try {
+        if ((Get-Content -LiteralPath $pidFile -Raw).Trim() -eq [string]$PID) { Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue }
+    } catch { }
+}
+
 # ================================================================ 入口
 
 switch ($Mode) {
     'GUI' { Start-Gui }
     'Guard' { Invoke-Guard }
+    'Toast' { Show-ToastWindow -Kind $Kind }
     default { Invoke-Cli }
 }
