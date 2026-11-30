@@ -37,7 +37,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $Script:AppName = 'ApexDialGuard FULL'
-$Script:Version = '1.1'
+$Script:Version = '1.1.1'
 $Script:DataDir = Join-Path $env:LOCALAPPDATA 'ApexDialGuard'
 $Script:ConfigFile = Join-Path $Script:DataDir 'config.json'
 $Script:CredFile = Join-Path $Script:DataDir 'cred.dat'
@@ -87,10 +87,21 @@ function Test-Internet {
 }
 
 function Get-ConnectedDialName {
+    # 优先用配置里的连接名判断：只要这个接口拿到了 IP，就算已连接。
+    # 不依赖名字里的关键词，也不受系统语言影响。
+    try {
+        $cfg = Get-Config
+        if ($cfg -and $cfg.ConnName) {
+            $ip = Get-NetIPAddress -InterfaceAlias $cfg.ConnName -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($ip) { return $cfg.ConnName }
+        }
+    } catch { }
+
+    # 兜底：扫一遍网络位置，按常见关键词猜
     try {
         foreach ($p in (Get-NetConnectionProfile -ErrorAction SilentlyContinue)) {
             if ($p.InterfaceAlias -and $p.InterfaceAlias -eq $p.Name) {
-                if ($p.Name -match '宽带|拨号|连接|PPPoE|Broadband|Dial') { return $p.Name }
+                if ($p.Name -match '宽带|拨号|连接|PPPoE|Broadband|Dial|ADSL|WAN|PPP') { return $p.Name }
             }
         }
     } catch { }
@@ -561,7 +572,7 @@ public class DpiHelper {
             <Border Width="4" Height="22" CornerRadius="2" Background="#E23B2E" Margin="0,0,10,0" VerticalAlignment="Center"/>
             <TextBlock Text="ApexDialGuard FULL" Style="{StaticResource H1}"/>
             <Border Background="#1B2029" CornerRadius="4" Padding="6,2" Margin="10,0,0,0" VerticalAlignment="Center">
-              <TextBlock Text="v1.1" Style="{StaticResource Muted}" FontSize="10"/>
+              <TextBlock Text="v1.1.1" Style="{StaticResource Muted}" FontSize="10"/>
             </Border>
           </StackPanel>
           <TextBlock Text="反作弊打断拨号后自动重连 · 开机自动拨号" Style="{StaticResource Muted}" Margin="14,6,0,0"/>
