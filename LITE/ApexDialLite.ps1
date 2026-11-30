@@ -21,12 +21,13 @@
 [CmdletBinding()]
 param(
     [ValidateSet('GUI', 'Auto', 'Tray', 'Dial', 'Status', 'BootOn', 'BootOff', 'Install', 'Uninstall')]
-    [string]$Mode = 'GUI'
+    [string]$Mode = 'GUI',
+    [switch]$AssumeOffline
 )
 
 $ErrorActionPreference = 'Continue'
 $Script:AppName = 'ApexDialGuard LITE'
-$Script:Version = '1.0'
+$Script:Version = '1.0.1'
 $Script:DataDir = Join-Path $env:LOCALAPPDATA 'ApexDialLite'
 $Script:ConfigFile = Join-Path $Script:DataDir 'config.json'
 $Script:CredFile = Join-Path $Script:DataDir 'cred.dat'
@@ -66,7 +67,7 @@ function Test-Internet {
         try {
             $client = New-Object System.Net.Sockets.TcpClient
             $iar = $client.BeginConnect($p.Host, $p.Port, $null, $null)
-            if ($iar.AsyncWaitHandle.WaitOne(900) -and $client.Connected) { return $true }
+            if ($iar.AsyncWaitHandle.WaitOne(500) -and $client.Connected) { return $true }
         } catch { } finally { if ($client) { try { $client.Close() } catch { } } }
     }
     return $false
@@ -164,19 +165,37 @@ function Get-Cred2 {
 
 # ================================================================ 拨号
 
-function Disconnect-Dial([string]$Name) {
-    try { (& rasdial $Name /disconnect 2>&1) | Out-Null } catch { }
-    Start-Sleep -Seconds 2
+function Get-DialIp([string]$Name) {
+    $a = Get-NetIPAddress -InterfaceAlias $Name -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($a -and $a.IPAddress) { return $a.IPAddress }
+    return $null
 }
 
-function Connect-Dial([string]$Name, [int]$Attempts = 4, [int]$Delay = 4) {
+function Disconnect-Dial([string]$Name) {
+    # 幂等：没有会话时只会报错，不产生副作用
+    try { (& rasdial $Name /disconnect 2>&1) | Out-Null } catch { }
+    Start-Sleep -Milliseconds 800
+}
+
+function Connect-Dial([string]$Name, [int]$Attempts = 3, [int]$Delay = 2) {
     $c = Get-Cred2
     if (-not $c) { Write-Log '缺少账号密码，无法拨号'; return $false }
     for ($i = 1; $i -le $Attempts; $i++) {
         try {
             (& rasdial $Name $c.User $c.Password 2>&1) | Out-Null
-            if ($LASTEXITCODE -eq 0) { Write-Log ('拨号成功（第 ' + $i + ' 次）'); return $true }
-            Write-Log ('拨号失败（' + $i + '/' + $Attempts + '，错误码 ' + $LASTEXITCODE + '）')
+            if ($LASTEXITCODE -eq 0) {
+                # 必须真的拿到 IP 才算成功：僵尸会话会"拨号成功"但没有 IP
+                for ($j = 0; $j -lt 8; $j++) {
+                    if (Get-DialIp $Name) {
+                        Write-Log ('拨号成功（第 ' + $i + ' 次）')
+                        return $true
+                    }
+                    Start-Sleep -Milliseconds 300
+                }
+                Write-Log ('拨号返回成功但没拿到 IP（第 ' + $i + ' 次），视为失败')
+            } else {
+                Write-Log ('拨号失败（' + $i + '/' + $Attempts + '，错误码 ' + $LASTEXITCODE + '）')
+            }
         } catch {
             Write-Log ('拨号异常：' + $_.Exception.Message)
         }
@@ -185,14 +204,18 @@ function Connect-Dial([string]$Name, [int]$Attempts = 4, [int]$Delay = 4) {
     return $false
 }
 
-function Ensure-Online([string]$Name) {
-    if (Test-Internet) { return $true }
+function Ensure-Online([string]$Name, [switch]$KnownOffline) {
+    # 已确认断网时跳过重复探测，省掉最多 2.7 秒
+    if (-not $KnownOffline -and (Test-Internet)) { return $true }
     Write-Log '检测到断网，开始恢复'
-    if ((Get-ConnectedDialName) -eq $Name) { Disconnect-Dial $Name }
+    # 无条件断开：僵尸会话在 RAS 里仍显示已连接，但接口没有 IP，
+    # 不显式断开的话，后面怎么拨都拿不到地址。
+    Disconnect-Dial $Name
+    Write-Log '已发送断开指令'
     if (Connect-Dial $Name) {
-        for ($i = 0; $i -lt 6; $i++) {
+        for ($i = 0; $i -lt 10; $i++) {
             if (Test-Internet) { Write-Log '已恢复联网'; return $true }
-            Start-Sleep -Seconds 1
+            Start-Sleep -Milliseconds 500
         }
     }
     Write-Log '恢复失败'
@@ -239,7 +262,7 @@ function New-DesktopShortcut {
 
 if ($Mode -eq 'Dial') {
     $cfg = Get-Config
-    if (Ensure-Online $cfg.ConnName) { Write-Host '已联网' } else { Write-Host '恢复失败' }
+    if (Ensure-Online $cfg.ConnName -KnownOffline:$AssumeOffline) { Write-Host '已联网' } else { Write-Host '恢复失败' }
     exit
 }
 if ($Mode -eq 'Status') {
@@ -700,10 +723,10 @@ function Step-Probe {
         $c = New-Object System.Net.Sockets.TcpClient
         $script:Probe = [pscustomobject]@{ Client = $c; Task = $c.ConnectAsync($spec.Host, $spec.Port); Start = (Get-Date) }
     } catch { $script:Probe = $null }
-    $script:NextProbe = (Get-Date).AddMilliseconds(900)
+    $script:NextProbe = (Get-Date).AddMilliseconds(500)
 }
 
-function Start-ReconnectWorker {
+function Start-ReconnectWorker([switch]$AssumeOffline) {
     if ($script:Busy) { return }
     if (-not (Get-Cred2)) { $el['TxtHint'].Text = '先保存账号密码'; return }
     $script:Busy = $true
@@ -711,9 +734,9 @@ function Start-ReconnectWorker {
     $el['TxtHint'].Text = '重连中…'
     $el['BtnReconnect'].IsEnabled = $false
     try {
-        $script:Child = Start-Process 'powershell.exe' -PassThru -WindowStyle Hidden -ArgumentList @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Mode', 'Dial'
-        )
+        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Mode', 'Dial')
+        if ($AssumeOffline) { $argList += '-AssumeOffline' }
+        $script:Child = Start-Process 'powershell.exe' -PassThru -WindowStyle Hidden -ArgumentList $argList
     } catch { $script:Busy = $false }
 }
 
@@ -721,7 +744,7 @@ function Start-ReconnectWorker {
 
 $script:Tray = New-Object System.Windows.Forms.NotifyIcon
 $script:Tray.Icon = [System.Drawing.SystemIcons]::Application
-$script:Tray.Text = 'APEX 拨号助手'
+$script:Tray.Text = 'ApexDialGuard LITE'
 $script:Tray.Visible = $true
 
 $script:Menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -871,11 +894,11 @@ $timer.Add_Tick({
                 }
             } catch { }
         }
-        if ($script:AutoOn -and -not $script:Busy -and $script:Online -eq $false -and $script:ProbeFails -ge 2 -and ((Get-Date) - $script:LastAttempt).TotalSeconds -gt 30) {
+        if ($script:AutoOn -and -not $script:Busy -and $script:Online -eq $false -and $script:ProbeFails -ge 2 -and ((Get-Date) - $script:LastAttempt).TotalSeconds -gt 8) {
             if (((Get-Date) - $script:GameSeen).TotalSeconds -lt 120) {
                 $script:Reconnects++
                 Write-Log ('自动重连触发（第 ' + $script:Reconnects + ' 次）')
-                Start-ReconnectWorker
+                Start-ReconnectWorker -AssumeOffline
             }
         }
     })
